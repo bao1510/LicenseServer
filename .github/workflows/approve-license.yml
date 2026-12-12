@@ -1,1 +1,114 @@
+name: Approve Machine License
 
+on:
+  issues:
+    types: [labeled]
+  workflow_dispatch:
+    inputs:
+      machine_id:
+        description: "SHA-256 Machine ID của máy cần cấp quyền"
+        required: true
+        type: string
+      license_id:
+        description: "Mã License (ví dụ: TRIAL-7D hoặc BAO-PRO)"
+        required: true
+        default: "TRIAL-7D"
+        type: string
+      days:
+        description: "Số ngày hiệu lực (0 = vĩnh viễn)"
+        required: true
+        default: "7"
+        type: string
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  grant-license:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'labeled' && github.event.label.name == 'approved')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Update licenses.json
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          ISSUE_BODY: ${{ github.event.issue.body }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          DISPATCH_MACHINE_ID: ${{ inputs.machine_id }}
+          DISPATCH_LICENSE_ID: ${{ inputs.license_id }}
+          DISPATCH_DAYS: ${{ inputs.days }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $machineId = ""
+          $licenseId = "TRIAL-7D"
+          $days = 7
+
+          if ($env:EVENT_NAME -eq "workflow_dispatch") {
+            $machineId = $env:DISPATCH_MACHINE_ID.Trim().ToLower()
+            $licenseId = $env:DISPATCH_LICENSE_ID.Trim()
+            [int]::TryParse($env:DISPATCH_DAYS, [ref]$days) | Out-Null
+          } else {
+            # Đọc JSON nằm trong nội dung Issue (hoặc dòng MACHINE_ID=...)
+            if ($env:ISSUE_BODY -match '(?m)^MACHINE_ID\s*=\s*([0-9a-fA-F]{64})') {
+              $machineId = $matches[1].ToLower()
+            } elseif ($env:ISSUE_BODY -match '\{[\s\S]*\}') {
+              $parsed = $matches[0] | ConvertFrom-Json
+              $machineId = ([string]$parsed.machine_id).Trim().ToLower()
+              if ($parsed.license_id) { $licenseId = [string]$parsed.license_id }
+              if ($parsed.days) { $days = [int]$parsed.days }
+            }
+          }
+
+          if ([string]::IsNullOrWhiteSpace($machineId)) {
+            Write-Error "Không tìm thấy machine_id hợp lệ."
+            exit 1
+          }
+
+          $jsonPath = "licenses.json"
+          if (-not (Test-Path $jsonPath)) {
+            @{ licenses = @() } | ConvertTo-Json -Depth 6 | Set-Content -Path $jsonPath -Encoding UTF8
+          }
+
+          $root = Get-Content -Path $jsonPath -Raw -Encoding UTF8 | ConvertFrom-Json
+          if ($null -eq $root.licenses) {
+            $root | Add-Member -NotePropertyName "licenses" -NotePropertyValue @() -Force
+          }
+
+          $targetLic = $root.licenses | Where-Object { $_.license_id -eq $licenseId } | Select-Object -First 1
+          if ($null -eq $targetLic) {
+            $targetLic = [PSCustomObject]@{
+              license_id = $licenseId
+              allowed_machines = @()
+            }
+            $root.licenses = @($root.licenses) + $targetLic
+          }
+
+          $nowUtc = [DateTimeOffset]::UtcNow
+          $expiresUtc = if ($days -gt 0) { $nowUtc.AddDays($days).ToString("o") } else { $null }
+
+          $machines = @($targetLic.allowed_machines | Where-Object { $_ -ne $null -and $_.machine_id -ne $machineId })
+          $newEntry = [PSCustomObject]@{
+            machine_id = $machineId
+            created_at = $nowUtc.ToString("o")
+            expires_at = $expiresUtc
+          }
+          $targetLic.allowed_machines = @($machines) + $newEntry
+
+          $root | ConvertTo-Json -Depth 6 | Set-Content -Path $jsonPath -Encoding UTF8
+
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add licenses.json
+          git commit -m "Grant license $licenseId to $machineId"
+          git push
+
+          if ($env:EVENT_NAME -eq "labeled" -and $env:ISSUE_NUMBER) {
+            gh issue comment $env:ISSUE_NUMBER --body "Đã tự động cấp license **$licenseId** cho máy ``$machineId`` (hạn: $(if ($days -gt 0) { "$days ngày" } else { "Vĩnh viễn" }))."
+            gh issue close $env:ISSUE_NUMBER
+          }
