@@ -27,8 +27,9 @@ permissions:
 jobs:
   grant-license:
     if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'labeled' && github.event.label.name == 'approved')
+      (github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'labeled' && github.event.label.name == 'approved')) &&
+      github.actor == 'bao1510'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repo
@@ -45,70 +46,99 @@ jobs:
           DISPATCH_DAYS: ${{ inputs.days }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          $ErrorActionPreference = "Stop"
+
           $machineId = ""
           $licenseId = "TRIAL-7D"
           $days = 7
 
           if ($env:EVENT_NAME -eq "workflow_dispatch") {
-            $machineId = $env:DISPATCH_MACHINE_ID.Trim().ToLower()
-            $licenseId = $env:DISPATCH_LICENSE_ID.Trim()
+            $machineId = ([string]$env:DISPATCH_MACHINE_ID).Trim().ToLower()
+            $licenseId = if ([string]::IsNullOrWhiteSpace($env:DISPATCH_LICENSE_ID)) { "TRIAL-7D" } else { ([string]$env:DISPATCH_LICENSE_ID).Trim() }
             [int]::TryParse($env:DISPATCH_DAYS, [ref]$days) | Out-Null
           } else {
-            # Đọc JSON nằm trong nội dung Issue (hoặc dòng MACHINE_ID=...)
-            if ($env:ISSUE_BODY -match '(?m)^MACHINE_ID\s*=\s*([0-9a-fA-F]{64})') {
+            if ($env:ISSUE_BODY -match '(?m)MACHINE_ID\s*=\s*([0-9a-fA-F]{64})') {
               $machineId = $matches[1].ToLower()
             } elseif ($env:ISSUE_BODY -match '\{[\s\S]*\}') {
               $parsed = $matches[0] | ConvertFrom-Json
               $machineId = ([string]$parsed.machine_id).Trim().ToLower()
-              if ($parsed.license_id) { $licenseId = [string]$parsed.license_id }
-              if ($parsed.days) { $days = [int]$parsed.days }
+              if (-not [string]::IsNullOrWhiteSpace([string]$parsed.license_id)) {
+                $licenseId = ([string]$parsed.license_id).Trim()
+              }
+              if ($null -ne $parsed.days) {
+                $days = [int]$parsed.days
+              }
             }
           }
 
-          if ([string]::IsNullOrWhiteSpace($machineId)) {
-            Write-Error "Không tìm thấy machine_id hợp lệ."
-            exit 1
+          if ($machineId -notmatch '^[0-9a-f]{64}$') {
+            throw "Không tìm thấy SHA-256 machine_id hợp lệ (64 ký tự hex)."
           }
 
           $jsonPath = "licenses.json"
           if (-not (Test-Path $jsonPath)) {
-            @{ licenses = @() } | ConvertTo-Json -Depth 6 | Set-Content -Path $jsonPath -Encoding UTF8
+            [PSCustomObject]@{ licenses = @() } | ConvertTo-Json -Depth 6 | Set-Content -Path $jsonPath -Encoding UTF8
           }
 
-          $root = Get-Content -Path $jsonPath -Raw -Encoding UTF8 | ConvertFrom-Json
+          $rawJson = Get-Content -Path $jsonPath -Raw -Encoding UTF8
+          $root = if ([string]::IsNullOrWhiteSpace($rawJson)) {
+            [PSCustomObject]@{ licenses = @() }
+          } else {
+            $rawJson | ConvertFrom-Json
+          }
+
           if ($null -eq $root.licenses) {
             $root | Add-Member -NotePropertyName "licenses" -NotePropertyValue @() -Force
           }
 
-          $targetLic = $root.licenses | Where-Object { $_.license_id -eq $licenseId } | Select-Object -First 1
+          $licensesList = [System.Collections.Generic.List[object]]::new()
+          foreach ($lic in @($root.licenses)) {
+            if ($null -ne $lic) { $licensesList.Add($lic) }
+          }
+
+          $targetLic = $licensesList | Where-Object { $_.license_id -eq $licenseId } | Select-Object -First 1
           if ($null -eq $targetLic) {
             $targetLic = [PSCustomObject]@{
               license_id = $licenseId
               allowed_machines = @()
             }
-            $root.licenses = @($root.licenses) + $targetLic
+            $licensesList.Add($targetLic)
           }
 
           $nowUtc = [DateTimeOffset]::UtcNow
           $expiresUtc = if ($days -gt 0) { $nowUtc.AddDays($days).ToString("o") } else { $null }
 
-          $machines = @($targetLic.allowed_machines | Where-Object { $_ -ne $null -and $_.machine_id -ne $machineId })
-          $newEntry = [PSCustomObject]@{
+          $machinesList = [System.Collections.Generic.List[object]]::new()
+          foreach ($m in @($targetLic.allowed_machines)) {
+            if ($null -ne $m -and ([string]$m.machine_id).ToLower() -ne $machineId) {
+              $machinesList.Add($m)
+            }
+          }
+
+          $machinesList.Add([PSCustomObject]@{
             machine_id = $machineId
             created_at = $nowUtc.ToString("o")
             expires_at = $expiresUtc
-          }
-          $targetLic.allowed_machines = @($machines) + $newEntry
+          })
+
+          $targetLic.allowed_machines = $machinesList.ToArray()
+          $root.licenses = $licensesList.ToArray()
 
           $root | ConvertTo-Json -Depth 6 | Set-Content -Path $jsonPath -Encoding UTF8
 
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add licenses.json
-          git commit -m "Grant license $licenseId to $machineId"
-          git push
 
-          if ($env:EVENT_NAME -eq "labeled" -and $env:ISSUE_NUMBER) {
-            gh issue comment $env:ISSUE_NUMBER --body "Đã tự động cấp license **$licenseId** cho máy ``$machineId`` (hạn: $(if ($days -gt 0) { "$days ngày" } else { "Vĩnh viễn" }))."
+          $status = git status --porcelain
+          if (-not [string]::IsNullOrWhiteSpace($status)) {
+            git commit -m "Grant license $licenseId to $machineId"
+            git pull --rebase origin main
+            git push origin main
+          }
+
+          if ($env:EVENT_NAME -eq "labeled" -and -not [string]::IsNullOrWhiteSpace($env:ISSUE_NUMBER)) {
+            $hanText = if ($days -gt 0) { "$days ngày" } else { "Vĩnh viễn" }
+            gh issue comment $env:ISSUE_NUMBER --body "Đã tự động cấp license **$licenseId** cho máy ``$machineId`` (hạn: $hanText). @bao1510"
             gh issue close $env:ISSUE_NUMBER
           }
